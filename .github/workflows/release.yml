@@ -12,14 +12,26 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.25"
-      - name: Build
+      - name: Build and package
         run: |
-          mkdir -p dist
+          mkdir -p dist pkg
           for arch in amd64 arm64; do
             GOOS=linux GOARCH=$arch CGO_ENABLED=0 go build -trimpath \
               -o dist/neoscout-linux-$arch ./cmd/neoscout
+            stage="neoscout-linux-$arch"
+            mkdir -p "pkg/$stage"
+            cp "dist/neoscout-linux-$arch" "pkg/$stage/neoscout"
+            cp packaging/install-offline.sh "pkg/$stage/install-offline.sh"
+            cp README.md "pkg/$stage/README.md"
+            chmod +x "pkg/$stage/neoscout" "pkg/$stage/install-offline.sh"
+            tar -C pkg -czf "dist/$stage.tar.gz" "$stage"
           done
+          ls -la dist
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/neoscout-linux-*
+          files: |
+            dist/neoscout-linux-amd64
+            dist/neoscout-linux-arm64
+            dist/neoscout-linux-amd64.tar.gz
+            dist/neoscout-linux-arm64.tar.gz

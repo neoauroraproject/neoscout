@@ -47,18 +47,39 @@ server's own terminal shows, live, what arrives there — so a one-way path
 
 ## Install
 
+Run it with `sudo` on both servers so the raw-IP methods and the well-known
+ports are included.
+
+### Offline (for a cut-off / Iran-access server)
+
+The Iran server usually can't reach GitHub, so install from a tarball:
+
+1. On any machine **with** internet, open the
+   [latest release](https://github.com/neoauroraproject/neoscout/releases/latest)
+   and download the tarball for the server's CPU —
+   `neoscout-linux-amd64.tar.gz` (most VPSes) or `neoscout-linux-arm64.tar.gz`.
+2. Copy it to the server (scp, rsync, a USB stick…).
+3. On the server:
+
+   ```sh
+   tar xzf neoscout-linux-amd64.tar.gz
+   sudo ./neoscout-linux-amd64/install-offline.sh
+   ```
+
+That copies the `neoscout` binary into `/usr/local/bin`. The binary is fully
+static — no other files, no network, nothing else to install.
+
+### Online (where GitHub is reachable)
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/neoauroraproject/neoscout/main/install.sh | sudo sh
 ```
 
-Or build from source (Go 1.25+):
+### From source (Go 1.25+)
 
 ```sh
 go build -o neoscout ./cmd/neoscout
 ```
-
-Run it with `sudo` on both servers so the raw-IP methods and the well-known
-ports are included.
 
 ## Notes
 
