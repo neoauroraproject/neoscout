@@ -26,6 +26,7 @@ jobs:
             chmod +x "pkg/$stage/neoscout" "pkg/$stage/install-offline.sh"
             tar -C pkg -czf "dist/$stage.tar.gz" "$stage"
           done
+          (cd dist && sha256sum neoscout-linux-* > SHA256SUMS)
           ls -la dist
       - name: Release
         uses: softprops/action-gh-release@v2
@@ -35,3 +36,4 @@ jobs:
             dist/neoscout-linux-arm64
             dist/neoscout-linux-amd64.tar.gz
             dist/neoscout-linux-arm64.tar.gz
+            dist/SHA256SUMS

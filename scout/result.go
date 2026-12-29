@@ -26,6 +26,7 @@ const (
 type MethodResult struct {
 	Name  string `json:"name"`
 	Title string `json:"title"`
+	Label string `json:"label"` // English, for terminals
 	Cat   Cat    `json:"cat"`
 	Port  int    `json:"port,omitempty"`
 	Proto int    `json:"proto,omitempty"`
@@ -42,9 +43,22 @@ type MethodResult struct {
 	// Durable is set when frames kept arriving through the whole window,
 	// not only at the start.
 	Durable bool `json:"durable"`
-	// Mbps and RTTms are filled for methods that reached the speed stage.
+	// Mbps is measured for the TCP methods, which send as fast as they can.
 	Mbps  float64 `json:"mbps,omitempty"`
 	RTTms float64 `json:"rtt_ms,omitempty"`
+
+	// Sent is how many frames went out. Lossy is set when a paced method
+	// lost more than a fifth of them on the way there and back.
+	Sent  uint32 `json:"sent,omitempty"`
+	Lossy bool   `json:"lossy,omitempty"`
+
+	// Taken is set when another program has the port on the far server. The
+	// method is tested all the same, on that port or, when Alt is set, on
+	// this one instead. Skipped is set when neither worked, so its grade
+	// means nothing.
+	Taken   bool `json:"taken,omitempty"`
+	Alt     int  `json:"alt,omitempty"`
+	Skipped bool `json:"skipped,omitempty"`
 
 	Build Build  `json:"build"`
 	Grade Grade  `json:"grade"`
@@ -59,14 +73,23 @@ type RunResult struct {
 	Started time.Time      `json:"started"`
 	Took    float64        `json:"took_s"`
 	Methods []MethodResult `json:"methods"`
-	// Notes are for information only, never the verdict: how ping and a
-	// plain probe to known foreign hosts behaved, so the operator sees the
-	// "ICMP dead, TCP alive" picture the tester is built for.
-	Notes []string `json:"notes,omitempty"`
+	// Tallied is set when the far server's own count was read, over the
+	// agent or in-band. Without it an upload whose replies were lost can't
+	// be told from one that never arrived.
+	Tallied bool `json:"tallied"`
 	// Best is the name of the highest-grading method with a tunnel to
 	// build ("" = none got through).
 	Best string `json:"best,omitempty"`
 	Err  string `json:"err,omitempty"`
+}
+
+// Arrived is how many percent of a paced method's frames made it there and
+// back.
+func (r MethodResult) Arrived() int {
+	if r.Sent == 0 {
+		return 0
+	}
+	return int(min(100, uint64(r.DownCount)*100/uint64(r.Sent)))
 }
 
 // grade decides a method's grade from what each direction did.

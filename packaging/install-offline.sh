@@ -9,7 +9,10 @@ BIN="$DIR/neoscout"
 [ -f "$BIN" ] || { echo "neoscout binary not found next to this script ($BIN)" >&2; exit 1; }
 DEST="${DEST:-/usr/local/bin}"
 mkdir -p "$DEST"
-cp "$BIN" "$DEST/neoscout"
-chmod 0755 "$DEST/neoscout"
-echo "installed: $DEST/neoscout"
-"$DEST/neoscout" version
+# Copy beside, then rename: a neoscout that is running can't be written over.
+cp "$BIN" "$DEST/.neoscout.new"
+chmod 0755 "$DEST/.neoscout.new"
+mv -f "$DEST/.neoscout.new" "$DEST/neoscout"
+echo "installed: $("$DEST/neoscout" version)"
+[ -d /etc/neotunnel ] && echo "NeoTunnel found: its servers are offered in the menu, and results show in its panel"
+echo "start: sudo neoscout"

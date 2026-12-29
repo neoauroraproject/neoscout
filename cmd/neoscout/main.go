@@ -1,22 +1,22 @@
 // Command neoscout is a standalone connectivity tester that runs next to
 // NeoTunnel without touching it. On a server that has turned "Iran access"
 // — ping abroad is dead, yet some paths may still carry bytes — it sends a
-// peer real traffic in every shape (plain, TLS with an allowed name, DNS/
-// NTP/QUIC/WireGuard/STUN shaped UDP, and raw ICMP/IP-in-IP/GRE/ESP/
-// FakeTCP) and reports which get through, each way, judged by bytes rather
+// peer real traffic in every shape (noise, TLS with several names, DNS/NTP/
+// QUIC/STUN shaped UDP, WireGuard, VXLAN, IPIP, GRE, 6to4, ESP, FakeTCP…) and reports which get through, each way, judged by bytes rather
 // than by ping.
 //
 // It has two sides and no control channel of its own:
 //
-//	on the foreign server:  sudo neoscout post --code SC1.…
+//	on the foreign server:  sudo neoscout post --code SC2.…
 //	on the Iran server:     sudo neoscout run <foreign-ip>
 //
-// `run` prints the exact `post` command to paste on the far server, waits
-// for you to start it, then runs the suite.
+// `run` prints the exact command to paste on the far server (it installs
+// neoscout there and starts it), notices when it answers, then runs the
+// suite. With no arguments it is a small menu that also offers the servers
+// already added to NeoTunnel on this machine.
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -28,19 +28,34 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/neoauroraproject/neoscout/scout"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
+
+// installURL installs neoscout and runs it with the arguments given.
+const installURL = "https://raw.githubusercontent.com/neoauroraproject/neoscout/main/install.sh"
+
+// manualFor is how long the responder listens unless told otherwise: time
+// enough to paste the command on the other server.
+const manualFor = 900
 
 func main() {
-	if len(os.Args) < 2 {
-		usage()
-		os.Exit(2)
-	}
 	var err error
+	if len(os.Args) < 2 {
+		if !isTerminal() {
+			usage()
+			os.Exit(2)
+		}
+		if err = menu(); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	switch os.Args[1] {
 	case "run":
 		err = cmdRun(os.Args[2:])
@@ -63,23 +78,21 @@ func main() {
 }
 
 func usage() {
-	fmt.Print(`neoscout — standalone connectivity tester for NeoTunnel servers
+	fmt.Print(`neoscout: which shapes of traffic still reach another server?
 
-  On the FOREIGN server:   sudo neoscout post --code SC1.…
-  On the IRAN server:      sudo neoscout run <foreign-ip>
-
-Commands:
-  run <foreign-ip>   test every shape of traffic to the foreign server
-  post --code …      run the responder (use the code 'run' prints)
-  code --src <ip>    mint a code up front (for scripted/two-step runs)
-  version            print the version
+  sudo neoscout                 menu: pick a server or type its IP
+  sudo neoscout run <ip>        test the path to a server (from the Iran server)
+  sudo neoscout post --code …   answer a test (on the foreign server)
+  neoscout code --src <ip>      mint a code up front, for scripts
+  neoscout version
 
 run flags:
-  --seconds N   how long the responder must stay up (default 90)
   --per D       how long each method transfers (default 2s)
   --size N      bytes per frame (default 1200)
   --only a,b    only these methods (default: all)
-  --yes         do not wait for Enter before sending
+  --seconds N   how long the other side listens (default 900)
+  --code C      use a code from 'neoscout code' that is already answered
+  --yes         start at once, without waiting for the other side to answer
 `)
 }
 
@@ -87,7 +100,7 @@ run flags:
 
 func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	seconds := fs.Int("seconds", 90, "how long the responder stays up")
+	seconds := fs.Int("seconds", manualFor, "how long the responder stays up")
 	per := fs.Duration("per", 2*time.Second, "per-method transfer time")
 	size := fs.Int("size", 1200, "bytes per frame")
 	only := fs.String("only", "", "comma-separated method names")
@@ -118,49 +131,94 @@ func cmdRun(args []string) error {
 		fmt.Println("note: not root — the raw methods (ICMP, GRE, IPIP, ESP, FakeTCP) will be skipped. Run with sudo to include them.")
 	}
 
-	var run scout.RunID
-	var key scout.Key
-	if *codeIn != "" {
-		var cs int
-		var derr error
-		run, key, _, cs, derr = decodeCode(*codeIn)
-		if derr != nil {
-			return derr
-		}
-		if cs > 0 {
-			*seconds = cs
-		}
-	} else {
-		src, e := localIPTo(peerIP)
-		if e != nil {
-			return fmt.Errorf("could not find this server's address toward %s: %w", peerIP, e)
-		}
-		run, key = scout.NewRunID(), scout.NewKey()
-		code := encodeCode(run, key, src, *seconds)
-		fmt.Println("Run this on the FOREIGN server (" + peerIP + "), as root:")
-		fmt.Println()
-		fmt.Println("    sudo neoscout post --code " + code)
-		fmt.Println()
-		if !*yes {
-			fmt.Print("Once the responder is up over there, press Enter here to start… ")
-			bufio.NewReader(os.Stdin).ReadString('\n')
-		}
-	}
-
 	opts := scout.RunOptions{PerMethod: *per, FrameSize: *size}
 	for _, s := range strings.Split(*only, ",") {
 		if s = strings.TrimSpace(s); s != "" {
 			opts.Only = append(opts.Only, s)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*seconds)*time.Second+time.Minute)
+	return runTest(peerIP, "", *codeIn, *seconds, *yes, opts)
+}
+
+// runTest is a whole run toward peerIP (name, when it is a NeoTunnel
+// server): hand out the command, wait for the answer, test, show, save.
+func runTest(peerIP, name, code string, seconds int, now bool, opts scout.RunOptions) error {
+	run, key := scout.NewRunID(), scout.NewKey()
+	if code != "" {
+		var err error
+		if run, key, _, seconds, err = decodeCode(code); err != nil {
+			return err
+		}
+	} else {
+		if now {
+			return fmt.Errorf("--yes needs --code: the other side must already be answering that code")
+		}
+		src, err := localIPTo(peerIP)
+		if err != nil {
+			return fmt.Errorf("could not find this server's address toward %s: %w", peerIP, err)
+		}
+		if ip := net.ParseIP(src); ip != nil && ip.IsPrivate() {
+			if a := neotunnelAddress(); a != "" {
+				src = a
+			} else {
+				fmt.Println(warnC("!"), "this server's address looks private ("+src+"); if it is behind NAT, use: neoscout code --src <public ip>")
+			}
+		}
+		fmt.Println()
+		fmt.Println(bold("Paste this on the other server (" + peerIP + "):"))
+		fmt.Println("it installs neoscout there and starts it")
+		fmt.Println()
+		fmt.Println("  " + installCommand(encodeCode(run, key, src, seconds)))
+		fmt.Println()
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	fmt.Println("testing… (sending real traffic in every shape)")
-	// No control channel: upload is judged by the return path; the far
-	// server's own terminal shows the authoritative tally live.
+	if !now {
+		fmt.Println(dim("Waiting for it to answer; the test then starts by itself. Enter starts it now, Ctrl+C quits."))
+		if !waitAnswer(ctx, peerIP, run, key, time.Duration(seconds)*time.Second) {
+			return fmt.Errorf("the other server did not answer")
+		}
+	}
+	fmt.Println(accent("›"), "testing: real traffic in every shape…")
 	res := scout.Run(ctx, peerIP, run, key, opts, nil)
-	printResult(res, peerIP)
+	if ctx.Err() != nil {
+		return fmt.Errorf("stopped")
+	}
+	res.Peer = name
+	printResult(res)
+	saveLast(res)
 	return nil
+}
+
+// waitAnswer returns true when the responder answers or Enter is pressed.
+func waitAnswer(ctx context.Context, peerIP string, run scout.RunID, key scout.Key, d time.Duration) bool {
+	wctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	up, enter := make(chan bool, 1), make(chan struct{}, 1)
+	go func() { up <- scout.Wait(wctx, peerIP, run, key) }()
+	if isTerminal() {
+		go func() {
+			if _, err := stdin.ReadString('\n'); err == nil {
+				enter <- struct{}{}
+			}
+		}()
+	}
+	select {
+	case ok := <-up:
+		if ok {
+			fmt.Println(okC("✓"), "the other server answered")
+		}
+		return ok
+	case <-enter:
+		cancel()
+		<-up
+		return ctx.Err() == nil
+	}
+}
+
+func installCommand(code string) string {
+	return "sudo bash -c 'set -o pipefail; command -v curl >/dev/null || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates; }; " +
+		"curl -fsSL " + installURL + " | sh -s -- post --code " + code + "'"
 }
 
 // ---------- code (mint one for scripted/two-step runs) ----------
@@ -168,7 +226,7 @@ func cmdRun(args []string) error {
 func cmdCode(args []string) error {
 	fs := flag.NewFlagSet("code", flag.ContinueOnError)
 	src := fs.String("src", "", "the initiator's (Iran server's) public IP")
-	seconds := fs.Int("seconds", 90, "how long the responder stays up")
+	seconds := fs.Int("seconds", manualFor, "how long the responder stays up")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -183,12 +241,12 @@ func cmdCode(args []string) error {
 
 func cmdPost(args []string) error {
 	fs := flag.NewFlagSet("post", flag.ContinueOnError)
-	code := fs.String("code", "", "the SC1.… code that `run` printed")
+	code := fs.String("code", "", "the SC2.… code that `run` printed")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *code == "" {
-		return fmt.Errorf("give the code `run` printed: --code SC1.…")
+		return fmt.Errorf("give the code `run` printed: --code SC2.…")
 	}
 	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
 		fmt.Println("note: not root — some low ports and the raw methods can't be served. Run with sudo for a full test.")
@@ -206,23 +264,28 @@ func cmdPost(args []string) error {
 		return err
 	}
 	defer post.Stop()
-	fmt.Printf("responder up for %ds, answering only %s\n", seconds, peerIP)
+	fmt.Printf("%s answering %s for up to %d minutes; it ends by itself after the test\n", okC("✓"), peerIP, (seconds+59)/60)
 	if busy := post.Report().Busy; len(busy) > 0 {
 		fmt.Println("ports already in use (not tested):", strings.Join(busy, ", "))
 	}
 	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	end := time.After(time.Duration(seconds) * time.Second)
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
 		select {
+		case <-post.Fetched():
+			time.Sleep(time.Second)
+			fmt.Println("\n" + okC("✓") + " the test is over; its result is on the other server")
+			printReport(post.Report())
+			return nil
 		case <-end:
 			fmt.Println()
 			printReport(post.Report())
 			return nil
 		case <-stop:
-			fmt.Println("\nstopped.")
+			fmt.Println()
 			printReport(post.Report())
 			return nil
 		case <-tick.C:
@@ -231,7 +294,7 @@ func cmdPost(args []string) error {
 	}
 }
 
-// ---------- the SC1 code ----------
+// ---------- the SC2 code ----------
 
 type codeJSON struct {
 	R string `json:"r"`
@@ -242,11 +305,14 @@ type codeJSON struct {
 
 func encodeCode(run scout.RunID, key scout.Key, srcIP string, seconds int) string {
 	b, _ := json.Marshal(codeJSON{R: run.String(), K: key.String(), P: srcIP, S: seconds})
-	return "SC1." + base64.RawURLEncoding.EncodeToString(b)
+	return "SC2." + base64.RawURLEncoding.EncodeToString(b)
 }
 
 func decodeCode(s string) (run scout.RunID, key scout.Key, peerIP string, seconds int, err error) {
-	raw := strings.TrimPrefix(s, "SC1.")
+	raw, ok := strings.CutPrefix(s, "SC2.")
+	if !ok {
+		return run, key, "", 0, fmt.Errorf("this code is not from this version of the tester; update both servers")
+	}
 	b, e := base64.RawURLEncoding.DecodeString(raw)
 	if e != nil {
 		return run, key, "", 0, fmt.Errorf("bad code")
@@ -282,53 +348,6 @@ func parseAddr(s string) (netip.Addr, error) {
 		return netip.Addr{}, fmt.Errorf("bad initiator IP %q in code", s)
 	}
 	return ip.Unmap(), nil
-}
-
-var gradeLabel = map[scout.Grade]string{
-	scout.GradeNone:   "—  nothing",
-	scout.GradeOneWay: "→  one way",
-	scout.GradeCut:    "x  cut",
-	scout.GradeStable: "✓  stable",
-	scout.GradeFast:   "✓✓ usable",
-}
-
-func printResult(res scout.RunResult, peerIP string) {
-	fmt.Printf("\nScout to %s — %.1fs\n", peerIP, res.Took)
-	fmt.Printf("  %-16s %-34s %-7s %-7s %-11s %s\n", "method", "shape", "up", "down", "grade", "speed")
-	for _, m := range res.Methods {
-		speed := ""
-		if m.Mbps > 0 {
-			speed = fmt.Sprintf("%.1f Mbps", m.Mbps)
-		} else if m.Err != "" {
-			speed = m.Err
-		}
-		fmt.Printf("  %-16s %-34s %-7s %-7s %-11s %s\n",
-			m.Name, clip(m.Title, 34), tally(m.Up, m.UpCount), tally(m.Down, m.DownCount), gradeLabel[m.Grade], speed)
-	}
-	fmt.Println()
-	for _, n := range res.Notes {
-		fmt.Println(" ", n)
-	}
-	if res.Best != "" {
-		fmt.Println("best path a tunnel can carry:", res.Best)
-	} else {
-		fmt.Println("no shape got through both ways with a tunnel to build.")
-	}
-}
-
-func tally(ok bool, n uint32) string {
-	if !ok {
-		return "·"
-	}
-	return fmt.Sprintf("%d", n)
-}
-
-func clip(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n-1]) + "…"
 }
 
 func printLive(r scout.Report) {

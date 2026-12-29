@@ -13,11 +13,16 @@ shape and counts what actually arrives, each way.
 
 ## What it tries
 
-- **TCP:** plain, HTTP-shaped, TLS (no SNI / an allowed server name / a
-  split ClientHello), SSH-shaped.
-- **UDP:** plain, and shaped like DNS, NTP, QUIC, WireGuard, STUN.
-- **Raw IP** (Linux, root): ICMP with a real payload, IP-in-IP (proto 4),
-  6in4 (41), GRE (47), ESP/IPsec (50), and FakeTCP (a bare TCP segment).
+36 methods, each with its real shape from the first byte on and nothing but
+encrypted noise after it:
+
+- **TCP:** noise (on 443, on another port, in tiny pieces), WebSocket, SSH,
+  TLS (no SNI / a foreign name / an Iranian name / another port / the
+  ClientHello split over two packets or two records).
+- **UDP:** noise (on 443, on a high port, with decoy packets), DNS, QUIC,
+  DTLS, STUN, NTP, WireGuard (also after noise), VXLAN, GENEVE, L2TPv3.
+- **Raw IP** (Linux, root): IPIP, 6to4, SIT, GRE, GRETAP, EoIP, L2TPv3,
+  ESP/IPsec, FakeTCP, ICMP with real data, and IPIP and GRE with noise inside.
 
 Each method is graded **nothing → one way → cut → stable → usable**, and the
 ones that get through name the NeoTunnel tunnel that carries traffic the same
@@ -33,17 +38,21 @@ packet, or the kernel's own echo of an ICMP probe, is never mistaken for a
 pass.
 
 ```
-# on the FOREIGN server (the peer), as root:
-sudo neoscout post --code SC1.…
-
-# on the IRAN server, as root:
-sudo neoscout run <foreign-ip>
+# on the IRAN server
+sudo neoscout
 ```
 
-`run` prints the exact `post` command to paste on the foreign server, waits
-for you to start it, then sends the suite and prints the result. The foreign
-server's own terminal shows, live, what arrives there — so a one-way path
-(upload works, replies are filtered) is visible on that side.
+The menu lists the servers already added to NeoTunnel on that machine, or
+takes an IP. It then prints one command to paste on the foreign server, which
+installs neoscout there and starts it. The test begins by itself as soon as
+that side answers, and the result is a table. The foreign side ends by itself.
+
+The far server's own count is read back over whichever TCP method got through,
+so an upload whose replies are lost shows as *one way*. If no TCP method
+passes, only that server's terminal knows what arrived.
+
+For scripts: `neoscout run <ip>`, `neoscout post --code …`,
+`neoscout code --src <ip>`.
 
 ## Install
 
@@ -83,11 +92,16 @@ go build -o neoscout ./cmd/neoscout
 
 ## Notes
 
-- It installs and runs entirely on its own; it does not read or change any
-  NeoTunnel configuration.
-- The responder opens every test port it can; a port already in use (443 by
-  a panel, say) is reported as busy and that method is left untested rather
-  than marked failed.
+- It works on its own. When NeoTunnel is on the same server it reads (never
+  changes) its server list for the menu, and leaves its last result in
+  `/var/lib/neoscout/last.json`, which NeoTunnel's panel shows.
+- Ports in use on the foreign server (443 by a panel, 22 by sshd) are tested
+  all the same. UDP is read off the network card. For TCP, a temporary
+  nftables rule brings only the test's own connections (from the Iran
+  server's address, source ports 61000-61999) to neoscout, and an iptables
+  rule lets them in; programs on those ports are not touched, and the rules
+  go away when the test ends. Without nftables a stand-in port is used.
+- Both servers need the same version.
 - Raw-IP methods need Linux and root; on other systems they are skipped and
   the TCP/UDP methods still run.
 
